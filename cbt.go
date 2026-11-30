@@ -40,6 +40,8 @@ import (
 	"text/template"
 	"time"
 
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/oauth2adapt"
 	"cloud.google.com/go/bigtable"
 	"cloud.google.com/go/civil"
 	"github.com/olekukonko/tablewriter"
@@ -74,7 +76,15 @@ type tableLike interface {
 
 func getCredentialOpts(opts []option.ClientOption) []option.ClientOption {
 	if ts := config.TokenSource; ts != nil {
-		opts = append(opts, option.WithTokenSource(ts))
+		credOpts := &auth.CredentialsOptions{
+			TokenProvider: oauth2adapt.TokenProviderFromTokenSource(ts),
+		}
+		if ud := strings.TrimSpace(config.CredsUniverseDomain); ud != "" {
+			credOpts.UniverseDomainProvider = auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+				return ud, nil
+			})
+		}
+		opts = append(opts, option.WithAuthCredentials(auth.NewCredentials(credOpts)))
 	}
 	if tlsCreds := config.TLSCreds; tlsCreds != nil {
 		opts = append(opts, option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)))
@@ -86,6 +96,9 @@ func getClientOpts(endpoint string) []option.ClientOption {
 	var opts []option.ClientOption
 	if endpoint != "" {
 		opts = append(opts, option.WithEndpoint(endpoint))
+	}
+	if ud := strings.TrimSpace(config.UniverseDomain); ud != "" {
+		opts = append(opts, option.WithUniverseDomain(ud))
 	}
 	opts = append(opts, option.WithUserAgent(buildUserAgent(cliUserAgent, config.UserAgent)))
 	return getCredentialOpts(opts)
@@ -224,7 +237,7 @@ Example:
 cbt -project my-project -instance my-instance lookup my-table $'\224\257\312W\365:\205d\333\2471\315\'
 
 
-For convenience, you can add values for the -project, -instance, -creds, -admin-endpoint and -data-endpoint
+For convenience, you can add values for the -project, -instance, -creds, -admin-endpoint, -data-endpoint and -universe-domain
 options to your ~/.cbtrc file in the following format:
 
 
@@ -233,6 +246,7 @@ options to your ~/.cbtrc file in the following format:
     creds = path-to-account-key.json
     admin-endpoint = hostname:port
     data-endpoint = hostname:port
+    universe-domain = googleapis.com
     auth-token = AJAvW039NO1nDcijk_J6_rFXG_...
     timeout = 30s
 

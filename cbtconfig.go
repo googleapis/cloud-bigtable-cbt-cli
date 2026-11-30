@@ -37,19 +37,26 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
+const (
+	defaultUniverseDomain = "googleapis.com"
+	universeDomainEnvVar  = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
+)
+
 // Config represents a configuration.
 type Config struct {
-	Project, Instance string                           // required
-	Creds             string                           // optional
-	AdminEndpoint     string                           // optional
-	DataEndpoint      string                           // optional
-	CertFile          string                           // optional
-	UserAgent         string                           // optional
-	AccessToken       string                           // optional
-	AuthToken         string                           // optional
-	Timeout           time.Duration                    // optional
-	TokenSource       oauth2.TokenSource               // derived
-	TLSCreds          credentials.TransportCredentials // derived
+	Project, Instance   string                           // required
+	Creds               string                           // optional
+	AdminEndpoint       string                           // optional
+	DataEndpoint        string                           // optional
+	UniverseDomain      string                           // optional
+	CertFile            string                           // optional
+	UserAgent           string                           // optional
+	AccessToken         string                           // optional
+	AuthToken           string                           // optional
+	Timeout             time.Duration                    // optional
+	TokenSource         oauth2.TokenSource               // derived
+	CredsUniverseDomain string                           // derived
+	TLSCreds            credentials.TransportCredentials // derived
 }
 
 // RequiredFlags describes the flag requirements for a cbt command.
@@ -74,6 +81,7 @@ func (c *Config) RegisterFlags() {
 	flag.StringVar(&c.Creds, "creds", c.Creds, "Path to the credentials file. If set, uses the application credentials in this file")
 	flag.StringVar(&c.AdminEndpoint, "admin-endpoint", c.AdminEndpoint, "Override the admin api endpoint")
 	flag.StringVar(&c.DataEndpoint, "data-endpoint", c.DataEndpoint, "Override the data api endpoint")
+	flag.StringVar(&c.UniverseDomain, "universe-domain", c.UniverseDomain, "Override the universe domain")
 	flag.StringVar(&c.CertFile, "cert-file", c.CertFile, "Override the TLS certificates file")
 	flag.StringVar(&c.UserAgent, "user-agent", c.UserAgent, "Override the user agent string")
 	flag.StringVar(&c.AccessToken, "access-token", c.AccessToken, "if set, use access token for requests")
@@ -105,6 +113,7 @@ func (c *Config) CheckFlags(required RequiredFlags) error {
 		c.SetFromGcloud()
 		if c.AccessToken != "" {
 			c.TokenSource = oauth2.StaticTokenSource(&oauth2.Token{AccessToken: c.AccessToken})
+			c.CredsUniverseDomain = c.effectiveUniverseDomain()
 		}
 	}
 	if required&ProjectRequired != 0 && c.Project == "" {
@@ -167,6 +176,8 @@ func readConfig(s *bufio.Scanner, filename string) (*Config, error) {
 			c.AdminEndpoint = val
 		case "data-endpoint":
 			c.DataEndpoint = val
+		case "universe-domain":
+			c.UniverseDomain = val
 		case "cert-file":
 			c.CertFile = val
 		case "user-agent":
@@ -201,18 +212,38 @@ type GcloudConfig struct {
 	Configuration struct {
 		Properties struct {
 			Core struct {
-				Project string `json:"project"`
+				Project        string `json:"project"`
+				UniverseDomain string `json:"universe_domain"`
 			} `json:"core"`
 		} `json:"properties"`
 	} `json:"configuration"`
 	Credential GcloudCredential `json:"credential"`
 }
 
-// GcloudCmdTokenSource holds the comamnd arguments. It is only intended to be set by the program.
+func normalizeUniverseDomain(ud string) string {
+	ud = strings.TrimSpace(ud)
+	if ud == "" {
+		return defaultUniverseDomain
+	}
+	return ud
+}
+
+func (c *Config) effectiveUniverseDomain() string {
+	if ud := strings.TrimSpace(c.UniverseDomain); ud != "" {
+		return ud
+	}
+	if ud := strings.TrimSpace(os.Getenv(universeDomainEnvVar)); ud != "" {
+		return ud
+	}
+	return defaultUniverseDomain
+}
+
+// GcloudCmdTokenSource holds the command arguments. It is only intended to be set by the program.
 // TODO(deklerk): Can this be unexported?
 type GcloudCmdTokenSource struct {
-	Command string
-	Args    []string
+	Command        string
+	Args           []string
+	UniverseDomain string
 }
 
 // Token implements the oauth2.TokenSource interface
@@ -220,6 +251,13 @@ func (g *GcloudCmdTokenSource) Token() (*oauth2.Token, error) {
 	gcloudConfig, err := LoadGcloudConfig(g.Command, g.Args)
 	if err != nil {
 		return nil, err
+	}
+	if g.UniverseDomain != "" {
+		gotUD := normalizeUniverseDomain(gcloudConfig.Configuration.Properties.Core.UniverseDomain)
+		wantUD := normalizeUniverseDomain(g.UniverseDomain)
+		if gotUD != wantUD {
+			return nil, fmt.Errorf("gcloud universe domain %q does not match expected universe domain %q", gotUD, wantUD)
+		}
 	}
 	return gcloudConfig.Credential.Token(), nil
 }
@@ -241,7 +279,7 @@ func LoadGcloudConfig(gcloudCmd string, gcloudCmdArgs []string) (*GcloudConfig, 
 }
 
 // SetFromGcloud retrieves and sets any missing config values from the gcloud
-// configuration if possible possible
+// configuration if possible.
 func (c *Config) SetFromGcloud() error {
 
 	if c.AccessToken == "" {
@@ -259,7 +297,7 @@ func (c *Config) SetFromGcloud() error {
 		log.Printf("-project flag unset, will use gcloud active project")
 	}
 
-	if c.Creds != "" && c.Project != "" {
+	if c.Project != "" && (c.Creds != "" || (c.AccessToken != "" && (strings.TrimSpace(c.UniverseDomain) != "" || strings.TrimSpace(os.Getenv(universeDomainEnvVar)) != ""))) {
 		return nil
 	}
 
@@ -269,23 +307,39 @@ func (c *Config) SetFromGcloud() error {
 	}
 
 	gcloudCmdArgs := []string{"config", "config-helper",
-		"--format=json(configuration.properties.core.project,credential)"}
+		"--format=json(configuration.properties.core.project,configuration.properties.core.universe_domain,credential)"}
 
 	gcloudConfig, err := LoadGcloudConfig(gcloudCmd, gcloudCmdArgs)
 	if err != nil {
 		return err
 	}
 
+	return c.applyGcloudConfig(gcloudConfig, gcloudCmd, gcloudCmdArgs)
+}
+
+func (c *Config) applyGcloudConfig(gcloudConfig *GcloudConfig, gcloudCmd string, gcloudCmdArgs []string) error {
 	if c.Project == "" && gcloudConfig.Configuration.Properties.Core.Project != "" {
 		log.Printf("gcloud active project is \"%s\"",
 			gcloudConfig.Configuration.Properties.Core.Project)
 		c.Project = gcloudConfig.Configuration.Properties.Core.Project
 	}
 
+	gcloudUD := strings.TrimSpace(gcloudConfig.Configuration.Properties.Core.UniverseDomain)
+	if strings.TrimSpace(c.UniverseDomain) == "" && strings.TrimSpace(os.Getenv(universeDomainEnvVar)) == "" && gcloudUD != "" {
+		log.Printf("gcloud active universe_domain is \"%s\"", gcloudUD)
+		c.UniverseDomain = gcloudUD
+	}
+
 	if c.AccessToken == "" && c.Creds == "" {
+		credsUD := normalizeUniverseDomain(gcloudUD)
+		c.CredsUniverseDomain = credsUD
 		c.TokenSource = oauth2.ReuseTokenSource(
 			gcloudConfig.Credential.Token(),
-			&GcloudCmdTokenSource{Command: gcloudCmd, Args: gcloudCmdArgs})
+			&GcloudCmdTokenSource{
+				Command:        gcloudCmd,
+				Args:           gcloudCmdArgs,
+				UniverseDomain: credsUD,
+			})
 	}
 
 	return nil

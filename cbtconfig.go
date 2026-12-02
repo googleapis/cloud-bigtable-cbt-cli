@@ -40,7 +40,10 @@ import (
 const (
 	defaultUniverseDomain = "googleapis.com"
 	universeDomainEnvVar  = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
+	emulatorHostEnvVar    = "BIGTABLE_EMULATOR_HOST"
 )
+
+var loadGcloudConfig = LoadGcloudConfig
 
 // Config represents a configuration.
 type Config struct {
@@ -110,10 +113,12 @@ func (c *Config) CheckFlags(required RequiredFlags) error {
 		if c.Creds != "" && c.AccessToken != "" {
 			return fmt.Errorf("-creds and -access-token should not both be specified")
 		}
-		c.SetFromGcloud()
+		err := c.SetFromGcloud()
 		if c.AccessToken != "" {
 			c.TokenSource = oauth2.StaticTokenSource(&oauth2.Token{AccessToken: c.AccessToken})
 			c.CredsUniverseDomain = c.effectiveUniverseDomain()
+		} else if err != nil && c.Creds == "" && os.Getenv(emulatorHostEnvVar) == "" {
+			return fmt.Errorf("failed to load gcloud credentials: %w (specify -creds, GOOGLE_APPLICATION_CREDENTIALS, or -access-token to override)", err)
 		}
 	}
 	if required&ProjectRequired != 0 && c.Project == "" {
@@ -259,6 +264,9 @@ func (g *GcloudCmdTokenSource) Token() (*oauth2.Token, error) {
 			return nil, fmt.Errorf("gcloud universe domain %q does not match expected universe domain %q", gotUD, wantUD)
 		}
 	}
+	if strings.TrimSpace(gcloudConfig.Credential.AccessToken) == "" {
+		return nil, fmt.Errorf("gcloud configuration did not return an access token")
+	}
 	return gcloudConfig.Credential.Token(), nil
 }
 
@@ -267,12 +275,12 @@ func (g *GcloudCmdTokenSource) Token() (*oauth2.Token, error) {
 func LoadGcloudConfig(gcloudCmd string, gcloudCmdArgs []string) (*GcloudConfig, error) {
 	out, err := execabs.Command(gcloudCmd, gcloudCmdArgs...).Output()
 	if err != nil {
-		return nil, fmt.Errorf("could not retrieve gcloud configuration")
+		return nil, fmt.Errorf("could not retrieve gcloud configuration: %w", err)
 	}
 
 	var gcloudConfig GcloudConfig
 	if err := json.Unmarshal(out, &gcloudConfig); err != nil {
-		return nil, fmt.Errorf("could not parse gcloud configuration")
+		return nil, fmt.Errorf("could not parse gcloud configuration: %w", err)
 	}
 
 	return &gcloudConfig, nil
@@ -281,8 +289,9 @@ func LoadGcloudConfig(gcloudCmd string, gcloudCmdArgs []string) (*GcloudConfig, 
 // SetFromGcloud retrieves and sets any missing config values from the gcloud
 // configuration if possible.
 func (c *Config) SetFromGcloud() error {
+	useEmulator := os.Getenv(emulatorHostEnvVar) != ""
 
-	if c.AccessToken == "" {
+	if c.AccessToken == "" && !useEmulator {
 		if c.Creds == "" {
 			c.Creds = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
 			if c.Creds == "" {
@@ -297,7 +306,7 @@ func (c *Config) SetFromGcloud() error {
 		log.Printf("-project flag unset, will use gcloud active project")
 	}
 
-	if c.Project != "" && (c.Creds != "" || (c.AccessToken != "" && (strings.TrimSpace(c.UniverseDomain) != "" || strings.TrimSpace(os.Getenv(universeDomainEnvVar)) != ""))) {
+	if c.Project != "" && (useEmulator || c.Creds != "" || (c.AccessToken != "" && (strings.TrimSpace(c.UniverseDomain) != "" || strings.TrimSpace(os.Getenv(universeDomainEnvVar)) != ""))) {
 		return nil
 	}
 
@@ -309,7 +318,7 @@ func (c *Config) SetFromGcloud() error {
 	gcloudCmdArgs := []string{"config", "config-helper",
 		"--format=json(configuration.properties.core.project,configuration.properties.core.universe_domain,credential)"}
 
-	gcloudConfig, err := LoadGcloudConfig(gcloudCmd, gcloudCmdArgs)
+	gcloudConfig, err := loadGcloudConfig(gcloudCmd, gcloudCmdArgs)
 	if err != nil {
 		return err
 	}
@@ -330,7 +339,10 @@ func (c *Config) applyGcloudConfig(gcloudConfig *GcloudConfig, gcloudCmd string,
 		c.UniverseDomain = gcloudUD
 	}
 
-	if c.AccessToken == "" && c.Creds == "" {
+	if c.AccessToken == "" && c.Creds == "" && os.Getenv(emulatorHostEnvVar) == "" {
+		if strings.TrimSpace(gcloudConfig.Credential.AccessToken) == "" {
+			return fmt.Errorf("gcloud configuration did not return an access token")
+		}
 		credsUD := normalizeUniverseDomain(gcloudUD)
 		c.CredsUniverseDomain = credsUD
 		c.TokenSource = oauth2.ReuseTokenSource(

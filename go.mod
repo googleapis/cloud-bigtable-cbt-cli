@@ -7,7 +7,8 @@ require (
 	cloud.google.com/go/auth/oauth2adapt v0.3.1
 	cloud.google.com/go/bigtable v1.58.2
 	github.com/google/go-cmp v0.7.0
-	github.com/jhump/protoreflect v1.17.0
+	github.com/jhump/protoreflect v1.17.1-0.20240913204751-8f5fd1dcb3c5
+	github.com/jhump/protoreflect/v2 v2.0.1
 	github.com/olekukonko/tablewriter v0.0.5
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sys v0.50.0

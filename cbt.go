@@ -749,6 +749,35 @@ var commands = []struct {
 		Required: ProjectAndInstanceRequired,
 	},
 	{
+		Name: "readmv",
+		Desc: "Read rows from a materialized view",
+		do:   doReadMV,
+		Usage: "cbt readmv <materialized-view-id> [start=<row-key>] [end=<row-key>] [prefix=<row-key-prefix>]" +
+			" [regex=<regex>] [columns=<family>:<qualifier>,...] [count=<n>] [cells-per-column=<n>]" +
+			" [app-profile=<app-profile-id>]\n\n" +
+			"  start=<row-key>                     Start reading at this row\n" +
+			"  end=<row-key>                       Stop reading before this row\n" +
+			"  prefix=<row-key-prefix>             Read rows with this prefix\n" +
+			"  regex=<regex>                       Read rows with keys matching this regex\n" +
+			"  reversed=<true|false>               Read rows in reverse order\n" +
+			"  columns=<family>:<qualifier>,...    Read only these columns, comma-separated\n" +
+			"  count=<n>                           Read only this many rows\n" +
+			"  cells-per-column=<n>                Read only this many cells per column\n" +
+			"  app-profile=<app-profile-id>        The app profile ID to use for the request\n" +
+			"  format-file=<path-to-format-file>   The path to a format-configuration file to use for the request\n" +
+			"  keys-only=<true|false>              Whether to print only row keys\n" +
+			"  include-stats=full                  Include a summary of request stats at the end of the request\n" +
+			"\n" +
+			"    Examples:\n" +
+			"      cbt readmv my-materialized-view prefix=phone columns=stats_summary:os_build,os_name count=10\n" +
+			"      cbt readmv my-materialized-view start=phone#4c410523#20190501 end=phone#4c410523#20190601\n" +
+			"      cbt readmv my-materialized-view regex=\"phone.*\" cells-per-column=1\n" +
+			"      cbt readmv my-materialized-view start=phone#4c410523#20190501 end=phone#4c410523#20190601 reversed=true count=10\n\n" +
+			"   Note: Using a regex without also specifying start, end, prefix, or count results in a full\n" +
+			"   materialized view scan, which can be slow.\n",
+		Required: ProjectAndInstanceRequired,
+	},
+	{
 		Name: "set",
 		Desc: "Set value of a cell (write)",
 		do:   doSet,
@@ -1349,16 +1378,20 @@ func doListClusters(ctx context.Context, args ...string) {
 }
 
 func printFullReadStats(stats *bigtable.FullReadStats) {
+	writeFullReadStats(stats, os.Stdout)
+}
+
+func writeFullReadStats(stats *bigtable.FullReadStats, w io.Writer) {
 	readStats := stats.ReadIterationStats
 	latencyStats := stats.RequestLatencyStats
-	fmt.Println("Summary Stats")
-	fmt.Println(strings.Repeat("=", 20))
-	fmt.Printf("rows_seen_count: %d\n", readStats.RowsSeenCount)
-	fmt.Printf("rows_returned_count: %d\n", readStats.RowsReturnedCount)
-	fmt.Printf("cells_seen_count: %d\n", readStats.CellsSeenCount)
-	fmt.Printf("cells_returned_count: %d\n", readStats.CellsReturnedCount)
-	fmt.Printf("frontend_server_latency: %dms\n", latencyStats.FrontendServerLatency.Milliseconds())
-	fmt.Println("")
+	fmt.Fprintln(w, "Summary Stats")
+	fmt.Fprintln(w, strings.Repeat("=", 20))
+	fmt.Fprintf(w, "rows_seen_count: %d\n", readStats.RowsSeenCount)
+	fmt.Fprintf(w, "rows_returned_count: %d\n", readStats.RowsReturnedCount)
+	fmt.Fprintf(w, "cells_seen_count: %d\n", readStats.CellsSeenCount)
+	fmt.Fprintf(w, "cells_returned_count: %d\n", readStats.CellsReturnedCount)
+	fmt.Fprintf(w, "frontend_server_latency: %dms\n", latencyStats.FrontendServerLatency.Milliseconds())
+	fmt.Fprintln(w, "")
 }
 
 func makeFullReadStatsOption(statsChannel *chan *bigtable.FullReadStats) bigtable.ReadOption {
@@ -1566,71 +1599,86 @@ var mddocTemplate = template.Must(template.New("mddoc").Funcs(template.FuncMap{
 {{end}}
 `))
 
-func doRead(ctx context.Context, args ...string) {
-	if len(args) < 1 {
-		log.Fatalf("usage: cbt read <table> [args ...]")
-	}
+type readParams struct {
+	rr             bigtable.RowRange
+	opts           []bigtable.ReadOption
+	statsChannel   chan *bigtable.FullReadStats
+	includeStats   string
+	formatFile     string
+	appProfile     string
+	authorizedView string
+}
 
-	parsed, err := parseArgs(args[1:], []string{
-		"authorized-view", "start", "end", "prefix", "columns", "count",
-		"cells-per-column", "regex", "app-profile", "limit",
-		"format-file", "keys-only", "include-stats", "reversed",
-	})
+var baseReadArgs = []string{
+	"start", "end", "prefix", "columns", "count",
+	"cells-per-column", "regex", "app-profile", "limit",
+	"format-file", "keys-only", "include-stats", "reversed",
+}
+
+func parseReadParams(args []string, allowAuthorizedView bool) (readParams, error) {
+	validArgs := baseReadArgs
+	if allowAuthorizedView {
+		validArgs = append([]string{"authorized-view"}, baseReadArgs...)
+	}
+	parsed, err := parseArgs(args, validArgs)
 	if err != nil {
-		log.Fatal(err)
+		return readParams{}, err
 	}
 	if _, ok := parsed["limit"]; ok {
 		// Be nicer; we used to support this, but renamed it to "end".
-		log.Fatal("Unknown arg key 'limit'; did you mean 'end'?")
+		return readParams{}, fmt.Errorf("unknown arg key 'limit'; did you mean 'end'?")
 	}
 	if (parsed["start"] != "" || parsed["end"] != "") && parsed["prefix"] != "" {
-		log.Fatal(`"start"/"end" may not be mixed with "prefix"`)
+		return readParams{}, fmt.Errorf(`"start"/"end" may not be mixed with "prefix"`)
 	}
 
-	var rr bigtable.RowRange
+	params := readParams{
+		statsChannel:   make(chan *bigtable.FullReadStats, 1),
+		includeStats:   parsed["include-stats"],
+		formatFile:     parsed["format-file"],
+		appProfile:     parsed["app-profile"],
+		authorizedView: parsed["authorized-view"],
+	}
 	if start, end := parsed["start"], parsed["end"]; end != "" {
-		rr = bigtable.NewRange(start, end)
+		params.rr = bigtable.NewRange(start, end)
 	} else if start != "" {
-		rr = bigtable.InfiniteRange(start)
+		params.rr = bigtable.InfiniteRange(start)
 	}
 	if prefix := parsed["prefix"]; prefix != "" {
-		rr = bigtable.PrefixRange(prefix)
+		params.rr = bigtable.PrefixRange(prefix)
 	}
 
-	var opts []bigtable.ReadOption
 	if count := parsed["count"]; count != "" {
 		n, err := strconv.ParseInt(count, 0, 64)
 		if err != nil {
-			log.Fatalf("Bad count %q: %v", count, err)
+			return readParams{}, fmt.Errorf("bad count %q: %v", count, err)
 		}
-		opts = append(opts, bigtable.LimitRows(n))
+		params.opts = append(params.opts, bigtable.LimitRows(n))
 	}
 
 	if reversedStr := parsed["reversed"]; reversedStr != "" {
 		reversed, err := strconv.ParseBool(reversedStr)
 		if err != nil {
-			log.Fatal(err)
+			return readParams{}, err
 		}
 		if reversed {
-			opts = append(opts, bigtable.ReverseScan())
+			params.opts = append(params.opts, bigtable.ReverseScan())
 		}
 	}
 
-	statsChannel := make(chan *bigtable.FullReadStats, 1)
-	includeStats := parsed["include-stats"]
-	switch includeStats {
+	switch params.includeStats {
 	case "":
 	case "full":
-		opts = append(opts, makeFullReadStatsOption(&statsChannel))
+		params.opts = append(params.opts, makeFullReadStatsOption(&params.statsChannel))
 	default:
-		log.Fatalf("Bad include-stats value: %q is not one of the supported stats views.", includeStats)
+		return readParams{}, fmt.Errorf("bad include-stats value: %q is not one of the supported stats views", params.includeStats)
 	}
 
 	var filters []bigtable.Filter
 	if cellsPerColumn := parsed["cells-per-column"]; cellsPerColumn != "" {
 		n, err := strconv.Atoi(cellsPerColumn)
 		if err != nil {
-			log.Fatalf("Bad number of cells per column %q: %v", cellsPerColumn, err)
+			return readParams{}, fmt.Errorf("bad number of cells per column %q: %v", cellsPerColumn, err)
 		}
 		filters = append(filters, bigtable.LatestNFilter(n))
 	}
@@ -1640,7 +1688,7 @@ func doRead(ctx context.Context, args ...string) {
 	if columns := parsed["columns"]; columns != "" {
 		columnFilters, err := parseColumnsFilter(columns)
 		if err != nil {
-			log.Fatal(err)
+			return readParams{}, err
 		}
 		filters = append(filters, columnFilters)
 	}
@@ -1648,51 +1696,82 @@ func doRead(ctx context.Context, args ...string) {
 	if keyStr := parsed["keys-only"]; keyStr != "" {
 		keysOnly, err = strconv.ParseBool(keyStr)
 		if err != nil {
-			log.Fatal(err)
+			return readParams{}, err
 		}
 	}
-
 	if keysOnly {
 		filters = append(filters, bigtable.StripValueFilter())
 	}
 
 	if len(filters) > 1 {
-		opts = append(opts, bigtable.RowFilter(bigtable.ChainFilters(filters...)))
+		params.opts = append(params.opts, bigtable.RowFilter(bigtable.ChainFilters(filters...)))
 	} else if len(filters) == 1 {
-		opts = append(opts, bigtable.RowFilter(filters[0]))
+		params.opts = append(params.opts, bigtable.RowFilter(filters[0]))
 	}
+	return params, nil
+}
 
-	formatFilePath := parsed["format-file"]
-	err = globalValueFormatting.setup(formatFilePath)
+func readRows(ctx context.Context, tbl bigtable.TableAPI, params readParams, out io.Writer) error {
+	// TODO(dsymonds): Support filters.
+	err := tbl.ReadRows(ctx, params.rr, func(r bigtable.Row) bool {
+		var buf bytes.Buffer
+		printRow(r, &buf)
+		fmt.Fprintln(out, buf.String())
+		return true
+	}, params.opts...)
+	if err != nil {
+		return fmt.Errorf("reading rows: %w", err)
+	}
+	select {
+	case stats := <-params.statsChannel:
+		writeFullReadStats(stats, out)
+	default:
+		if params.includeStats != "" {
+			return fmt.Errorf("stats were requested but not received")
+		}
+	}
+	return nil
+}
+
+func doRead(ctx context.Context, args ...string) {
+	if len(args) < 1 {
+		log.Fatalf("usage: cbt read <table> [args ...]")
+	}
+	params, err := parseReadParams(args[1:], true)
 	if err != nil {
 		log.Fatal(err)
 	}
+	if err := globalValueFormatting.setup(params.formatFile); err != nil {
+		log.Fatal(err)
+	}
 
-	authorizedView := parsed["authorized-view"]
+	c := getClient(bigtable.ClientConfig{AppProfile: params.appProfile})
 	var tbl bigtable.TableAPI
-	if authorizedView != "" {
-		tbl = getClient(bigtable.ClientConfig{AppProfile: parsed["app-profile"]}).OpenAuthorizedView(args[0], authorizedView)
+	if params.authorizedView != "" {
+		tbl = c.OpenAuthorizedView(args[0], params.authorizedView)
 	} else {
-		tbl = getClient(bigtable.ClientConfig{AppProfile: parsed["app-profile"]}).OpenTable(args[0])
+		tbl = c.OpenTable(args[0])
+	}
+	if err := readRows(ctx, tbl, params, os.Stdout); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func doReadMV(ctx context.Context, args ...string) {
+	if len(args) < 1 {
+		log.Fatalf("usage: cbt readmv <materialized-view-id> [args ...]")
+	}
+	params, err := parseReadParams(args[1:], false)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := globalValueFormatting.setup(params.formatFile); err != nil {
+		log.Fatal(err)
 	}
 
-	// TODO(dsymonds): Support filters.
-	err = tbl.ReadRows(ctx, rr, func(r bigtable.Row) bool {
-		var buf bytes.Buffer
-		printRow(r, &buf)
-		fmt.Println(buf.String())
-		return true
-	}, opts...)
-	if err != nil {
-		log.Fatalf("Reading rows: %v", err)
-	}
-	select {
-	case stats := <-statsChannel:
-		printFullReadStats(stats)
-	default:
-		if includeStats != "" {
-			log.Fatalf("Stats were requested but not received.")
-		}
+	tbl := getClient(bigtable.ClientConfig{AppProfile: params.appProfile}).OpenMaterializedView(args[0])
+	if err := readRows(ctx, tbl, params, os.Stdout); err != nil {
+		log.Fatal(err)
 	}
 }
 

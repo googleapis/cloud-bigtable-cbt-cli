@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
+	wrapperspb "google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 var (
@@ -488,14 +489,14 @@ func TestPrintRowWithHighTimestamp(t *testing.T) {
 	mut := bigtable.NewMutation()
 
 	loc, err := time.LoadLocation("US/Pacific")
-	if (err != nil) {
+	if err != nil {
 		t.Fatalf("Failed to load timezone: %v", err)
 	}
 
 	// a timestamp that is just over int64 max in nanoseconds
 	mut.Set("my-family", "foo", 9223372036855000, []byte("bar"))
 	err = tbl.Apply(ctx, "my-key", mut)
-	if (err != nil) {
+	if err != nil {
 		t.Fatalf("Could not write some rows to prepare the test.")
 	}
 	row, err := tbl.ReadRow(ctx, "my-key")
@@ -779,7 +780,7 @@ func mustMarshalProtoRows(values []*btpb.Value) []byte {
 	return b
 }
 
-func setupSQLTestClient(t *testing.T, srv *fakeSQLServer) *bigtable.Client {
+func setupTestBigtableClient(t *testing.T, srv btpb.BigtableServer, conf bigtable.ClientConfig) *bigtable.Client {
 	t.Helper()
 	lis, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
@@ -799,9 +800,9 @@ func setupSQLTestClient(t *testing.T, srv *fakeSQLServer) *bigtable.Client {
 	}
 	t.Cleanup(func() { conn.Close() })
 
-	client, err := bigtable.NewClient(context.Background(), "proj", "instance", option.WithGRPCConn(conn))
+	client, err := bigtable.NewClientWithConfig(context.Background(), "proj", "instance", conf, option.WithGRPCConn(conn))
 	if err != nil {
-		t.Fatalf("bigtable.NewClient() failed: %v", err)
+		t.Fatalf("bigtable.NewClientWithConfig() failed: %v", err)
 	}
 	t.Cleanup(func() { client.Close() })
 	return client
@@ -811,7 +812,7 @@ func TestExecuteSqlExecuteError(t *testing.T) {
 	srv := &fakeSQLServer{
 		executeErr: status.Error(codes.PermissionDenied, "Access denied"),
 	}
-	client := setupSQLTestClient(t, srv)
+	client := setupTestBigtableClient(t, srv, bigtable.ClientConfig{})
 
 	var out bytes.Buffer
 	err := executeSql(context.Background(), client, "SELECT * FROM mytable LIMIT 1", &out)
@@ -829,7 +830,7 @@ func TestExecuteSqlSuccess(t *testing.T) {
 			{Kind: &btpb.Value_StringValue{StringValue: "hello"}},
 		},
 	}
-	client := setupSQLTestClient(t, srv)
+	client := setupTestBigtableClient(t, srv, bigtable.ClientConfig{})
 
 	var out bytes.Buffer
 	if err := executeSql(context.Background(), client, "SELECT col FROM mytable LIMIT 1", &out); err != nil {
@@ -837,5 +838,266 @@ func TestExecuteSqlSuccess(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "hello") {
 		t.Errorf("executeSql() output = %q, want substring %q", out.String(), "hello")
+	}
+}
+
+type fakeReadRowsServer struct {
+	btpb.UnimplementedBigtableServer
+	gotReq    *btpb.ReadRowsRequest
+	responses []*btpb.ReadRowsResponse
+	readErr   error
+}
+
+func (s *fakeReadRowsServer) ReadRows(req *btpb.ReadRowsRequest, stream btpb.Bigtable_ReadRowsServer) error {
+	s.gotReq = proto.Clone(req).(*btpb.ReadRowsRequest)
+	if s.readErr != nil {
+		return s.readErr
+	}
+	for _, resp := range s.responses {
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestReadMVCommandRegistered(t *testing.T) {
+	for _, cmd := range commands {
+		if cmd.Name == "readmv" {
+			if cmd.do == nil {
+				t.Errorf("commands[readmv].do = nil, want non-nil")
+			}
+			if cmd.Required != ProjectAndInstanceRequired {
+				t.Errorf("commands[readmv].Required = %v, want %v", cmd.Required, ProjectAndInstanceRequired)
+			}
+			if !strings.Contains(cmd.Usage, "cbt readmv <materialized-view-id>") {
+				t.Errorf("commands[readmv].Usage = %q, want prefix usage for <materialized-view-id>", cmd.Usage)
+			}
+			return
+		}
+	}
+	t.Fatal("commands does not contain readmv")
+}
+
+func TestParseReadParams(t *testing.T) {
+	tests := []struct {
+		name                string
+		args                []string
+		allowAuthorizedView bool
+		wantErr             bool
+		wantAppProfile      string
+		wantAuthorizedView  string
+		wantIncludeStats    string
+		wantFormatFile      string
+	}{
+		{
+			name:                "read_allows_authorized_view",
+			args:                []string{"authorized-view=av1", "app-profile=ap1"},
+			allowAuthorizedView: true,
+			wantAppProfile:      "ap1",
+			wantAuthorizedView:  "av1",
+		},
+		{
+			name:                "readmv_rejects_authorized_view",
+			args:                []string{"authorized-view=av1"},
+			allowAuthorizedView: false,
+			wantErr:             true,
+		},
+		{
+			name:    "limit_rejected",
+			args:    []string{"limit=z"},
+			wantErr: true,
+		},
+		{
+			name:    "start_and_prefix_conflict",
+			args:    []string{"start=a", "prefix=b"},
+			wantErr: true,
+		},
+		{
+			name:    "end_and_prefix_conflict",
+			args:    []string{"end=z", "prefix=b"},
+			wantErr: true,
+		},
+		{
+			name:    "bad_count",
+			args:    []string{"count=abc"},
+			wantErr: true,
+		},
+		{
+			name:    "bad_reversed",
+			args:    []string{"reversed=maybe"},
+			wantErr: true,
+		},
+		{
+			name:    "bad_include_stats",
+			args:    []string{"include-stats=summary"},
+			wantErr: true,
+		},
+		{
+			name:    "bad_cells_per_column",
+			args:    []string{"cells-per-column=notanint"},
+			wantErr: true,
+		},
+		{
+			name:    "bad_keys_only",
+			args:    []string{"keys-only=maybe"},
+			wantErr: true,
+		},
+		{
+			name: "valid_readmv_args",
+			args: []string{
+				"prefix=phone",
+				"columns=stats_summary:os_name",
+				"count=5",
+				"cells-per-column=1",
+				"regex=phone.*",
+				"reversed=true",
+				"keys-only=true",
+				"include-stats=full",
+				"app-profile=mv-profile",
+				"format-file=fmt.yml",
+			},
+			allowAuthorizedView: false,
+			wantAppProfile:      "mv-profile",
+			wantIncludeStats:    "full",
+			wantFormatFile:      "fmt.yml",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseReadParams(tc.args, tc.allowAuthorizedView)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("parseReadParams(%v, %t) err = %v, wantErr %t", tc.args, tc.allowAuthorizedView, err, tc.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if got.appProfile != tc.wantAppProfile || got.authorizedView != tc.wantAuthorizedView || got.includeStats != tc.wantIncludeStats || got.formatFile != tc.wantFormatFile {
+				t.Errorf("parseReadParams(%v, %t) = (appProfile=%q, authorizedView=%q, includeStats=%q, formatFile=%q), want (%q, %q, %q, %q)",
+					tc.args, tc.allowAuthorizedView,
+					got.appProfile, got.authorizedView, got.includeStats, got.formatFile,
+					tc.wantAppProfile, tc.wantAuthorizedView, tc.wantIncludeStats, tc.wantFormatFile)
+			}
+		})
+	}
+}
+
+func TestReadRowsMaterializedView(t *testing.T) {
+	srv := &fakeReadRowsServer{
+		responses: []*btpb.ReadRowsResponse{
+			{
+				Chunks: []*btpb.ReadRowsResponse_CellChunk{
+					{
+						RowKey:          []byte("phone#1"),
+						FamilyName:      wrapperspb.String("stats_summary"),
+						Qualifier:       wrapperspb.Bytes([]byte("os_name")),
+						TimestampMicros: 1700000000000000,
+						Value:           []byte("android"),
+						RowStatus:       &btpb.ReadRowsResponse_CellChunk_CommitRow{CommitRow: true},
+					},
+				},
+				RequestStats: &btpb.RequestStats{
+					StatsView: &btpb.RequestStats_FullReadStatsView{
+						FullReadStatsView: &btpb.FullReadStatsView{
+							ReadIterationStats: &btpb.ReadIterationStats{
+								RowsSeenCount:      2,
+								RowsReturnedCount:  1,
+								CellsSeenCount:     3,
+								CellsReturnedCount: 1,
+							},
+							RequestLatencyStats: &btpb.RequestLatencyStats{},
+						},
+					},
+				},
+			},
+		},
+	}
+	client := setupTestBigtableClient(t, srv, bigtable.ClientConfig{AppProfile: "mv-profile"})
+	params, err := parseReadParams([]string{
+		"prefix=phone",
+		"columns=stats_summary:os_name",
+		"count=1",
+		"cells-per-column=1",
+		"reversed=true",
+		"include-stats=full",
+		"app-profile=mv-profile",
+	}, false)
+	if err != nil {
+		t.Fatalf("parseReadParams() failed: %v", err)
+	}
+
+	var out bytes.Buffer
+	if err := readRows(t.Context(), client.OpenMaterializedView("my-mv"), params, &out); err != nil {
+		t.Fatalf("readRows() failed: %v", err)
+	}
+	if srv.gotReq == nil {
+		t.Fatal("fakeReadRowsServer.ReadRows was not called")
+	}
+	if got, want := srv.gotReq.GetMaterializedViewName(), "projects/proj/instances/instance/materializedViews/my-mv"; got != want {
+		t.Errorf("ReadRowsRequest.MaterializedViewName = %q, want %q", got, want)
+	}
+	if got := srv.gotReq.GetTableName(); got != "" {
+		t.Errorf("ReadRowsRequest.TableName = %q, want empty", got)
+	}
+	if got := srv.gotReq.GetAuthorizedViewName(); got != "" {
+		t.Errorf("ReadRowsRequest.AuthorizedViewName = %q, want empty", got)
+	}
+	if got, want := srv.gotReq.GetAppProfileId(), "mv-profile"; got != want {
+		t.Errorf("ReadRowsRequest.AppProfileId = %q, want %q", got, want)
+	}
+	if got, want := srv.gotReq.GetRowsLimit(), int64(1); got != want {
+		t.Errorf("ReadRowsRequest.RowsLimit = %d, want %d", got, want)
+	}
+	if got := srv.gotReq.GetReversed(); !got {
+		t.Errorf("ReadRowsRequest.Reversed = %t, want true", got)
+	}
+	if got, want := srv.gotReq.GetRequestStatsView(), btpb.ReadRowsRequest_REQUEST_STATS_FULL; got != want {
+		t.Errorf("ReadRowsRequest.RequestStatsView = %v, want %v", got, want)
+	}
+	if srv.gotReq.GetFilter() == nil {
+		t.Errorf("ReadRowsRequest.Filter = nil, want non-nil filter")
+	}
+	if len(srv.gotReq.GetRows().GetRowRanges()) != 1 {
+		t.Errorf("len(ReadRowsRequest.Rows.RowRanges) = %d, want 1", len(srv.gotReq.GetRows().GetRowRanges()))
+	}
+	for _, wantSubstr := range []string{"phone#1", "stats_summary:os_name", "android", "rows_returned_count: 1"} {
+		if !strings.Contains(out.String(), wantSubstr) {
+			t.Errorf("readRows() output = %q, want substring %q", out.String(), wantSubstr)
+		}
+	}
+}
+
+func TestReadRowsMaterializedViewError(t *testing.T) {
+	srv := &fakeReadRowsServer{
+		readErr: status.Error(codes.Unimplemented, "Reading from a DELETE FROM materialized view is not supported"),
+	}
+	client := setupTestBigtableClient(t, srv, bigtable.ClientConfig{})
+	params, err := parseReadParams(nil, false)
+	if err != nil {
+		t.Fatalf("parseReadParams(nil, false) failed: %v", err)
+	}
+
+	var out bytes.Buffer
+	err = readRows(t.Context(), client.OpenMaterializedView("delete-mv"), params, &out)
+	if got, want := status.Code(err), codes.Unimplemented; got != want {
+		t.Fatalf("readRows() status code = %v (err=%v), want %v", got, err, want)
+	}
+	if out.Len() != 0 {
+		t.Errorf("readRows() wrote unexpected output on error: %q", out.String())
+	}
+}
+
+func TestReadRowsMissingRequestedStats(t *testing.T) {
+	srv := &fakeReadRowsServer{}
+	client := setupTestBigtableClient(t, srv, bigtable.ClientConfig{})
+	params, err := parseReadParams([]string{"include-stats=full"}, false)
+	if err != nil {
+		t.Fatalf("parseReadParams([include-stats=full], false) failed: %v", err)
+	}
+
+	var out bytes.Buffer
+	if err := readRows(t.Context(), client.OpenMaterializedView("my-mv"), params, &out); err == nil {
+		t.Fatal("readRows() succeeded when requested stats were omitted, want error")
 	}
 }

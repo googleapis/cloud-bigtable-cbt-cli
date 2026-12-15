@@ -1769,7 +1769,7 @@ func doReadMV(ctx context.Context, args ...string) {
 		log.Fatal(err)
 	}
 
-	tbl := getClient(bigtable.ClientConfig{AppProfile: params.appProfile}).OpenMaterializedView(args[0])
+	tbl := getClient(bigtable.ClientConfig{AppProfile: params.appProfile, DisableSession: true}).OpenMaterializedView(args[0])
 	if err := readRows(ctx, tbl, params, os.Stdout); err != nil {
 		log.Fatal(err)
 	}

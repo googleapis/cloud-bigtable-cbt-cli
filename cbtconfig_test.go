@@ -344,7 +344,7 @@ func TestCheckFlagsSetFromGcloudFailure(t *testing.T) {
 		}
 	})
 
-	t.Run("FailsWhenGcloudMissingInPATH", func(t *testing.T) {
+	t.Run("FallsBackToADCWhenGcloudMissingInPATH", func(t *testing.T) {
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
 		t.Setenv(emulatorHostEnvVar, "")
 		t.Setenv(universeDomainEnvVar, "")
@@ -354,8 +354,29 @@ func TestCheckFlagsSetFromGcloudFailure(t *testing.T) {
 			Project:  "test-proj",
 			Instance: "test-inst",
 		}
-		if err := c.CheckFlags(ProjectAndInstanceRequired); err == nil {
-			t.Fatal("CheckFlags() = nil, want error when gcloud is missing without explicit credentials")
+		if err := c.CheckFlags(ProjectAndInstanceRequired); err != nil {
+			t.Fatalf("CheckFlags() unexpected error when gcloud is missing in PATH: %v", err)
+		}
+		if c.TokenSource != nil {
+			t.Errorf("TokenSource = %v, want nil (ADC fallback)", c.TokenSource)
+		}
+		if c.CredsUniverseDomain != "" {
+			t.Errorf("CredsUniverseDomain = %q, want empty", c.CredsUniverseDomain)
+		}
+	})
+
+	t.Run("ReturnsMissingProjectWhenGcloudMissingInPATH", func(t *testing.T) {
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv(emulatorHostEnvVar, "")
+		t.Setenv(universeDomainEnvVar, "")
+		t.Setenv("PATH", "")
+
+		c := &Config{
+			Instance: "test-inst",
+		}
+		err := c.CheckFlags(ProjectAndInstanceRequired)
+		if err == nil || !strings.Contains(err.Error(), "missing -project") {
+			t.Fatalf("CheckFlags() error = %v, want missing -project", err)
 		}
 	})
 

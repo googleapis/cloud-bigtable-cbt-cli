@@ -22,6 +22,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/ioutil"
@@ -118,7 +119,11 @@ func (c *Config) CheckFlags(required RequiredFlags) error {
 			c.TokenSource = oauth2.StaticTokenSource(&oauth2.Token{AccessToken: c.AccessToken})
 			c.CredsUniverseDomain = c.effectiveUniverseDomain()
 		} else if err != nil && c.Creds == "" && os.Getenv(emulatorHostEnvVar) == "" {
-			return fmt.Errorf("failed to load gcloud credentials: %w (specify -creds, GOOGLE_APPLICATION_CREDENTIALS, or -access-token to override)", err)
+			if errors.Is(err, execabs.ErrNotFound) {
+				log.Printf("gcloud not found in PATH, falling back to Application Default Credentials")
+			} else {
+				return fmt.Errorf("failed to load gcloud credentials: %w (specify -creds, GOOGLE_APPLICATION_CREDENTIALS, or -access-token to override)", err)
+			}
 		}
 	}
 	if required&ProjectRequired != 0 && c.Project == "" {
